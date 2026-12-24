@@ -1,16 +1,11 @@
 name: Validate docker images
 
+# No path filter: "Lint Dockerfiles" is a required check, and a required check that
+# never starts blocks the pull request. The matrix is empty when no image changed.
 on:
   pull_request:
     branches:
       - main
-    paths:
-      - "**.Dockerfile"
-      - "README.md"
-      - ".github/matrix.json"
-      - ".github/scripts/**"
-      - ".github/workflows/validate.yml"
-      - ".github/workflows/build-and-push.yml"
 
 permissions:
   contents: read
@@ -70,7 +65,7 @@ jobs:
 
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          if [ -z "$BASE" ] || [ -z "$HEAD" ] || ! git diff --name-only "$BASE" "$HEAD" > /tmp/changed.txt; then
+          if [ -z "$BASE" ] || [ -z "$HEAD" ] || ! git diff --name-only "$BASE...$HEAD" > /tmp/changed.txt; then
             USE_FULL=true
           fi
 
