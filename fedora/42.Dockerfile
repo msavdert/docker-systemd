@@ -6,6 +6,7 @@ ENV container=docker
 
 RUN INSTALL_PKGS='findutils initscripts iproute python3 sudo' \
     && dnf makecache \
+    && dnf upgrade -y \
     && dnf install -y $INSTALL_PKGS \
     && dnf clean all
 
@@ -16,7 +17,5 @@ RUN find /etc/systemd/system \
     -not -name '*systemd-tmpfiles*' \
     -not -name '*systemd-user-sessions*' \
     -print0 | xargs -0 rm -vf
-
-VOLUME ["/sys/fs/cgroup"]
 
 ENTRYPOINT ["/usr/sbin/init"]
