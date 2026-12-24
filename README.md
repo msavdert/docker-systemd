@@ -33,6 +33,17 @@ docker run -d --name systemd-ubuntu-24.04 \
   ghcr.io/msavdert/docker-systemd:ubuntu-24.04
 ```
 
+On a host with cgroup v2, most tags also boot without access to the host's cgroup tree, which isolates the container better:
+
+```bash
+docker run -d --name systemd-ubuntu-24.04 \
+  --privileged \
+  --cgroupns=private \
+  ghcr.io/msavdert/docker-systemd:ubuntu-24.04
+```
+
+`amazonlinux-2`, `centos-7`, `debian-10`, `debian-11`, `fedora-39`, `fedora-40`, `fedora-41` and `oraclelinux-7` still need the `/sys/fs/cgroup` mount.
+
 ## Why this repository exists
 
 Most upstream container images are intentionally minimal. That is usually the right default, but it is not ideal when you need a realistic systemd-based environment for infrastructure testing.
@@ -54,7 +65,7 @@ The tag name is always the full distro identifier, not just the version number. 
 | Amazon Linux | `amazonlinux-2`, `amazonlinux-2023`, `amazonlinux-2027` (preview) | `amazonlinux-2`: `linux/amd64`<br>`amazonlinux-2023`, `amazonlinux-2027`: `linux/amd64`, `linux/arm64` |
 | CentOS | `centos-7` | `linux/amd64` |
 | Debian | `debian-10`, `debian-11`, `debian-12`, `debian-13`, `debian-forky` (preview) | `linux/amd64`, `linux/arm64` |
-| Fedora | `fedora-39`, `fedora-40`, `fedora-41`, `fedora-42`, `fedora-43`, `fedora-44`, `fedora-45` (preview) | `linux/amd64`, `linux/arm64` |
+| Fedora | `fedora-39`, `fedora-40`, `fedora-41`, `fedora-42`, `fedora-43`, `fedora-44`, `fedora-45` | `linux/amd64`, `linux/arm64` |
 | openSUSE | `opensuse-15.6`, `opensuse-16.0`, `opensuse-16.1`, `opensuse-tumbleweed` | `linux/amd64`, `linux/arm64` |
 | Oracle Linux | `oraclelinux-7`, `oraclelinux-8`, `oraclelinux-9`, `oraclelinux-10` | `linux/amd64`, `linux/arm64` |
 | Rocky Linux | `rockylinux-8`, `rockylinux-9`, `rockylinux-10` | `linux/amd64`, `linux/arm64` |
@@ -62,7 +73,6 @@ The tag name is always the full distro identifier, not just the version number. 
 
 Tags marked "preview" track a pre-release or moving upstream and carry no stability guarantee:
 
-- `fedora-45`: Fedora 45 is in beta until its final release.
 - `amazonlinux-2027`: AWS public preview, not for production. General availability has not been announced.
 - `debian-forky`: Debian testing. It has no release date, and its content changes with each weekly rebuild.
 
@@ -79,9 +89,13 @@ These tags are frozen because their upstream distributions are end of life:
 - `fedora-39`
 - `fedora-40`
 - `fedora-41`
+- `fedora-42`
+- `fedora-43`
+- `opensuse-15.6`
 - `oraclelinux-7`
+- `ubuntu-20.04`
 
-They stay published so existing pipelines keep working, but they are no longer rebuilt on the weekly schedule. They are rebuilt only when their own Dockerfile changes, so their contents age and may contain unpatched CVEs. Use them for legacy testing only, and prefer a supported tag for anything new. `debian-11` is built against `archive.debian.org`, because its repositories were removed from the regular Debian mirrors. The weekly schedule and the change detection that selects which images are built are described in `.github/workflows/build-and-push.yml`.
+They stay published so existing pipelines keep working, but they are no longer rebuilt on the weekly schedule. They are rebuilt only when their own Dockerfile changes or a maintainer starts a full build by hand, so their contents age and may contain unpatched CVEs. Use them for legacy testing only, and prefer a supported tag for anything new. `debian-11` is built against `archive.debian.org`, because its repositories were removed from the regular Debian mirrors. `ubuntu-20.04` counts as end of life here because its standard support ended in May 2025; updates now need an Ubuntu Pro subscription. The weekly schedule and the change detection that selects which images are built are described in `.github/workflows/build-and-push.yml`.
 
 ## Pinning
 
@@ -173,18 +187,21 @@ docker exec -it systemd-${DISTR}-${VERSION} /bin/bash
 Each image follows the same baseline approach:
 
 - install only what is needed for a usable systemd-based test environment
+- apply pending distribution updates at build time (supported tags)
 - prune unnecessary unit wants to reduce noise and boot overhead
 - keep distro-specific handling isolated to the places where it is required
 - use native systemd startup instead of shell wrapper entrypoints
 
 ## Automation
 
-The repository is maintained with four focused workflows:
+The repository is maintained with six focused workflows:
 
-- `validate.yml` lints Dockerfiles and test-builds images on pull requests
+- `validate.yml` lints Dockerfiles, checks that the matrix and this README agree, and builds and boots images on pull requests
 - `build-and-push.yml` publishes images to Docker Hub and GHCR on `main` and on a weekly schedule; scheduled builds skip end-of-life images
 - `release.yml` manages GitHub releases and updates `CHANGELOG.md` with semantic-release
 - `dockerhub-description.yml` syncs `README.md` to Docker Hub
+- `security-scan.yml` scans the supported published tags with Trivy every week and reports to code scanning
+- `pull-stats.yml` records the daily Docker Hub pull count on the `stats` branch
 
 ## Release notes
 

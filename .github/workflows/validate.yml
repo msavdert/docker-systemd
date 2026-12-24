@@ -6,9 +6,14 @@ on:
       - main
     paths:
       - "**.Dockerfile"
+      - "README.md"
       - ".github/matrix.json"
+      - ".github/scripts/**"
       - ".github/workflows/validate.yml"
       - ".github/workflows/build-and-push.yml"
+
+permissions:
+  contents: read
 
 # Superseded runs on the same PR or branch are cancelled; nothing is published here.
 concurrency:
@@ -23,11 +28,15 @@ jobs:
       - name: Checkout the codebase
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Check that matrix, Dockerfiles and README agree
+        run: .github/scripts/check-matrix.sh
+
       - name: Run hadolint
         run: |
           set -euo pipefail
           find . -name '*.Dockerfile' -print0 | while IFS= read -r -d '' dockerfile; do
-            docker run --rm -i --entrypoint hadolint hadolint/hadolint \
+            docker run --rm -i --entrypoint hadolint \
+              hadolint/hadolint:v2.17.0@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569 \
               --ignore DL3007 \
               --ignore DL3008 \
               --ignore DL3033 \
@@ -56,7 +65,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          FULL_MATRIX=$(jq -c '[.[] | {tag, dockerfile}]' .github/matrix.json)
+          FULL_MATRIX=$(jq -c '[.[] | {tag, dockerfile, skip_smoke}]' .github/matrix.json)
           USE_FULL=false
 
           BASE="${{ github.event.pull_request.base.sha }}"
@@ -69,12 +78,13 @@ jobs:
             MATRIX="$FULL_MATRIX"
           elif grep -qx '.github/workflows/validate.yml' /tmp/changed.txt \
             || grep -qx '.github/workflows/build-and-push.yml' /tmp/changed.txt \
+            || grep -qx '.github/scripts/smoke-test.sh' /tmp/changed.txt \
             || grep -qx '.github/matrix.json' /tmp/changed.txt; then
             MATRIX="$FULL_MATRIX"
           else
             MATRIX=$(jq -c --rawfile changed /tmp/changed.txt '
               ($changed | rtrimstr("\n") | split("\n")) as $files
-              | [ .[] | select(.dockerfile as $d | $files | index($d) != null) | {tag, dockerfile} ]
+              | [ .[] | select(.dockerfile as $d | $files | index($d) != null) | {tag, dockerfile, skip_smoke} ]
             ' .github/matrix.json)
           fi
 
@@ -91,6 +101,7 @@ jobs:
   build:
     name: Build test images
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     needs: prepare
     if: needs.prepare.outputs.is-empty != 'true'
     strategy:
@@ -105,13 +116,54 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # Two attempts, as in build-and-push.yml: distro mirrors fail transiently.
       - name: Build ${{ matrix.tag }}
+        id: build-1
+        continue-on-error: true
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           cache-from: type=gha,scope=${{ matrix.tag }}-pr
           cache-to: type=gha,mode=max,scope=${{ matrix.tag }}-pr,ignore-error=true
           context: .
           file: ${{ matrix.dockerfile }}
+          load: true
           platforms: linux/amd64
           push: false
           tags: local/${{ matrix.tag }}:pr
+
+      - name: Wait before retrying the build
+        if: steps.build-1.outcome == 'failure'
+        run: sleep 120
+
+      - name: Build ${{ matrix.tag }} (retry)
+        if: steps.build-1.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          cache-from: type=gha,scope=${{ matrix.tag }}-pr
+          cache-to: type=gha,mode=max,scope=${{ matrix.tag }}-pr,ignore-error=true
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          platforms: linux/amd64
+          push: false
+          tags: local/${{ matrix.tag }}:pr
+
+      - name: Smoke test ${{ matrix.tag }}
+        id: smoke
+        if: matrix.skip_smoke != true
+        run: |
+          .github/scripts/smoke-test.sh "local/${{ matrix.tag }}:pr" smoke
+          docker rm -f -v smoke > /dev/null
+          # Second mode documented in the README: no host cgroup mount.
+          DOCKER_CGROUP_ARGS="--cgroupns=private" \
+            .github/scripts/smoke-test.sh "local/${{ matrix.tag }}:pr" smoke
+
+      - name: Dump container diagnostics
+        if: failure() && steps.smoke.outcome == 'failure'
+        run: |
+          docker exec smoke journalctl -b --no-pager 2>&1 | tail -50 || true
+          docker logs --tail 50 smoke 2>&1 || true
+
+      - name: Remove smoke test container
+        if: always()
+        run: docker rm -f -v smoke || true
