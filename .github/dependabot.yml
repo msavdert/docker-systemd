@@ -5,6 +5,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 1
+    commit-message:
+      prefix: ci
     groups:
       github-actions:
         patterns:
@@ -23,6 +25,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 1
+    commit-message:
+      prefix: fix
     ignore:
       - dependency-name: "*"
         update-types:

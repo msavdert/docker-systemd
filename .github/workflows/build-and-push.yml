@@ -76,13 +76,19 @@ jobs:
             MATRIX="$SUPPORTED_MATRIX"
           elif [ "$USE_FULL" = "true" ]; then
             MATRIX="$FULL_MATRIX"
-          elif grep -qx '.github/workflows/build-and-push.yml' /tmp/changed.txt \
-            || grep -qx '.github/matrix.json' /tmp/changed.txt; then
-            MATRIX="$FULL_MATRIX"
           else
-            MATRIX=$(jq -c --rawfile changed /tmp/changed.txt '
+            # A workflow or matrix change rebuilds every supported tag. End-of-life
+            # tags are frozen: only a change to their own Dockerfile rebuilds them.
+            ALL_SUPPORTED=false
+            if grep -qxE '\.github/(workflows/build-and-push\.yml|matrix\.json)' /tmp/changed.txt; then
+              ALL_SUPPORTED=true
+            fi
+            MATRIX=$(jq -c --rawfile changed /tmp/changed.txt --argjson all "$ALL_SUPPORTED" '
               ($changed | rtrimstr("\n") | split("\n")) as $files
-              | [ .[] | select(.dockerfile as $d | $files | index($d) != null) ]
+              | [ .[] | select(
+                  ($all and .eol != true)
+                  or (.dockerfile as $d | $files | index($d) != null)
+                ) ]
             ' .github/matrix.json)
           fi
 
@@ -101,6 +107,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.is-empty != 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -197,7 +204,7 @@ jobs:
 
       - name: Wait before retrying the smoke build
         if: steps.smoke-build-1.outcome == 'failure'
-        run: sleep 30
+        run: sleep 120
 
       - name: Build ${{ matrix.tag }} for smoke test (retry)
         if: steps.smoke-build-1.outcome == 'failure'
@@ -214,56 +221,15 @@ jobs:
           push: false
           tags: local/${{ matrix.tag }}:smoke
 
-      # End-of-life images are frozen and may ship a systemd too old for
-      # `is-system-running --wait` (oraclelinux-7), so they skip the gate.
+      # "skip_smoke": true marks old frozen images, some with a systemd too old for
+      # `is-system-running --wait` (oraclelinux-7). They skip the gate.
       - name: Smoke test ${{ matrix.tag }}
         id: smoke
-        if: matrix.eol != true
+        if: matrix.skip_smoke != true
         env:
           SMOKE_IMAGE: local/${{ matrix.tag }}:smoke
           CONTAINER: smoke-${{ matrix.tag }}
-        run: |
-          set -euo pipefail
-
-          # Same flags as the README quick start.
-          docker run -d --name "$CONTAINER" \
-            --privileged \
-            -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-            --cgroupns=host \
-            "$SMOKE_IMAGE"
-
-          DEADLINE=$(( $(date +%s) + 180 ))
-          STATE=""
-          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-            if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" != "true" ]; then
-              echo "Container exited before systemd finished booting."
-              exit 1
-            fi
-
-            # An empty result means exec failed (systemd not ready yet); retry.
-            STATE=$(timeout 60 docker exec "$CONTAINER" systemctl is-system-running --wait 2>/dev/null || true)
-            echo "systemd state: ${STATE:-<none>}"
-
-            case "$STATE" in
-              running)
-                exit 0
-                ;;
-              degraded)
-                docker exec "$CONTAINER" systemctl --failed --no-pager || true
-                exit 0
-                ;;
-              ""|offline|initializing|starting)
-                sleep 2
-                ;;
-              *)
-                echo "Unexpected systemd state: $STATE"
-                exit 1
-                ;;
-            esac
-          done
-
-          echo "Timed out waiting for systemd; last state: ${STATE:-<none>}"
-          exit 1
+        run: .github/scripts/smoke-test.sh "$SMOKE_IMAGE" "$CONTAINER"
 
       - name: Dump container diagnostics
         if: failure() && steps.smoke.outcome == 'failure'
@@ -309,7 +275,7 @@ jobs:
 
       - name: Wait before retrying the push build
         if: steps.push-1.outcome == 'failure'
-        run: sleep 30
+        run: sleep 120
 
       - name: Build and push ${{ matrix.tag }} (retry)
         if: steps.push-1.outcome == 'failure'
@@ -343,7 +309,8 @@ jobs:
     needs:
       - prepare
       - docker
-    if: failure() && github.event_name == 'schedule'
+    # A job that hits its timeout may count as cancelled, which failure() misses.
+    if: (failure() || cancelled() || contains(needs.*.result, 'cancelled')) && github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     permissions:
       actions: read # list the failed jobs of this run
@@ -362,7 +329,7 @@ jobs:
           LABEL="ci-failure"
 
           FAILED=$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs" --paginate \
-            --jq '.jobs[] | select(.conclusion == "failure") | .name' \
+            --jq '.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out")) | .name' \
             | sed 's/^Build and push /- /' || true)
           if [ -z "$FAILED" ]; then
             FAILED="- (could not determine the failed jobs; see the run)"
@@ -381,3 +348,26 @@ jobs:
           else
             gh issue create --title "$TITLE" --label "$LABEL" --body "$BODY"
           fi
+
+  close-failure-issue:
+    name: Close the failure issue after a good scheduled build
+    needs:
+      - prepare
+      - docker
+    if: success() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Close the open failure issue
+        run: |
+          set -euo pipefail
+          gh issue list --label ci-failure --state open --json number,title \
+            --jq '.[] | select(.title == "Scheduled build failed") | .number' \
+            | while read -r number; do
+                gh issue close "$number" --comment "Scheduled build succeeded: $RUN_URL"
+              done
